@@ -96,6 +96,107 @@ SQL tests: 12 passed, 0 failed
 crash tests: all passed
 ```
 
+
+### More scenarios
+
+Moving 200 from hana to liam inside a transaction, then changing my mind. After `ROLLBACK` the balances are back:
+
+```text
+$ ./jdb -table shop.db < tx.sql
+  BEGIN;
+  UPDATE accounts SET balance = balance - 200 WHERE owner = 'hana';
+  UPDATE accounts SET balance = balance + 200 WHERE owner = 'liam';
+  SELECT owner, balance FROM accounts;
+  ROLLBACK;
+  SELECT owner, balance FROM accounts;
+(1 row changed)
+(1 row changed)
+┌───────┬─────────┐
+│ owner │ balance │
+├───────┼─────────┤
+│ hana  │     300 │
+│ liam  │     500 │
+│ omar  │ NULL    │
+└───────┴─────────┘
+(3 rows)
+┌───────┬─────────┐
+│ owner │ balance │
+├───────┼─────────┤
+│ hana  │     500 │
+│ liam  │     300 │
+│ omar  │ NULL    │
+└───────┴─────────┘
+(3 rows)
+```
+
+One `INSERT` with two rows, where the second row breaks the primary key. The first row is not saved either, because each statement is atomic:
+
+```text
+$ ./jdb -table shop.db -c "INSERT INTO accounts (id, owner, balance) VALUES (10, 'priya', 50), (1, 'dup', 0);"
+Error: UNIQUE constraint failed: accounts.id
+
+$ ./jdb -table shop.db -c "SELECT COUNT(*) AS rows FROM accounts;"
+┌──────┐
+│ rows │
+├──────┤
+│    3 │
+└──────┘
+(1 row)
+
+$ ./jdb -table shop.db -c "INSERT INTO accounts (owner, balance) VALUES (NULL, 5);"
+Error: NOT NULL constraint failed: accounts.owner
+```
+
+NULL handling, same as SQLite:
+
+```text
+$ ./jdb -table shop.db -c "SELECT owner, balance, balance > 100 AS rich, balance IS NULL AS unknown FROM accounts ORDER BY id;"
+┌───────┬─────────┬──────┬─────────┐
+│ owner │ balance │ rich │ unknown │
+├───────┼─────────┼──────┼─────────┤
+│ hana  │     500 │    1 │       0 │
+│ liam  │     300 │    1 │       0 │
+│ omar  │ NULL    │ NULL │       1 │
+└───────┴─────────┴──────┴─────────┘
+(3 rows)
+
+$ ./jdb -table shop.db -c "SELECT COUNT(*) AS all_rows, COUNT(balance) AS with_balance, SUM(balance) AS total FROM accounts;"
+┌──────────┬──────────────┬───────┐
+│ all_rows │ with_balance │ total │
+├──────────┼──────────────┼───────┤
+│        3 │            2 │   800 │
+└──────────┴──────────────┴───────┘
+(1 row)
+```
+
+After adding 5,000 rows, a condition on the primary key seeks straight to the range, but a condition on another column has to scan the whole table:
+
+```text
+$ ./jdb -table shop.db -c "EXPLAIN SELECT owner FROM accounts WHERE id BETWEEN 100 AND 110;"
+SEARCH accounts USING INTEGER PRIMARY KEY (rowid 100..110)
+FILTER
+
+$ ./jdb -table shop.db -c "EXPLAIN SELECT owner FROM accounts WHERE balance BETWEEN 100 AND 110;"
+SCAN accounts (full table)
+FILTER
+```
+
+The B+tree self-check, then one range query and the cache stats:
+
+```text
+$ printf '.check\n' | ./jdb shop.db
+accounts: ok (5003 rows)
+
+$ printf 'SELECT COUNT(*) FROM accounts WHERE id BETWEEN 100 AND 110;\n.stats\n' | ./jdb shop.db
+11
+pages in file:      40 (160 KB)
+buffer pool:        3 frames cached (capacity 256)
+page requests:      36 hits, 3 misses (92.3% hit rate)
+disk:               3 page reads, 0 page writes, 0 evictions
+transactions:       0 committed, 0 WAL frames written
+table accounts     B+tree depth 2, root page 1
+```
+
 ## Architecture
 
 ```
