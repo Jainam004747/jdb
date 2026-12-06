@@ -2,9 +2,9 @@
 
 ![CI](https://github.com/Jainam004747/jdb/actions/workflows/ci.yml/badge.svg)
 
-jdb is a relational database engine written from scratch in C, about 3,400 lines with no dependencies. It stores tables in **B+trees** inside a single file of 4 KB pages, caches pages in a **buffer pool**, makes transactions atomic and crash-safe with a **write-ahead log**, and runs **SQL** through a hand-written parser and an iterator-based query executor.
+jdb is a relational database engine I wrote from scratch in C. It is around 3,400 lines with no dependencies. Tables are stored as B+trees inside one file of 4 KB pages, pages are cached in a buffer pool, and a write-ahead log makes transactions safe if the process crashes. SQL goes through my own parser and a query executor that works one row at a time.
 
-Its output is checked against **SQLite**: every SQL test script must produce byte-for-byte the same results from both.
+I checked it against SQLite. Every SQL test script has to give exactly the same output from both, byte for byte.
 
 ```
 $ ./jdb shop.db
@@ -28,26 +28,18 @@ SORT for ORDER BY
 
 ## Features
 
-- **Storage:** a single database file of 4 KB pages, with slotted leaf pages for variable-length rows.
-- **B+tree** per table, keyed by rowid:
-  - leaf and internal node splits;
-  - linked leaves for range scans;
-  - an append-optimised split for sequential ids, which halves file size;
-  - a structural self-check (`.check`).
-- **Buffer pool:** LRU eviction, pin counts, and hit/miss statistics (`.stats`).
-- **Transactions:** `BEGIN` / `COMMIT` / `ROLLBACK`, plus autocommit for single statements.
-  - The redo write-ahead log has CRC32-checksummed frames.
-  - Crash recovery runs on startup, and torn writes are detected.
-  - Statements are atomic: constraints are checked before anything is written.
-- **SQL:**
-  - `CREATE TABLE` / `DROP TABLE` with `INTEGER` / `TEXT` columns, `INTEGER PRIMARY KEY`, `NOT NULL`;
-  - `INSERT` (multi-row), `UPDATE`, `DELETE`;
-  - `SELECT` with `WHERE`, `GROUP BY`, `ORDER BY` (multiple keys, `ASC`/`DESC`, aliases, positions), `LIMIT` / `OFFSET`;
-  - aggregates `COUNT`, `SUM`, `MIN`, `MAX`, and functions `LENGTH`, `UPPER`, `LOWER`, `ABS`, `TYPEOF`;
-  - three-valued `NULL` logic, `BETWEEN`, `IS [NOT] NULL`, `||`;
-  - `EXPLAIN`.
-- **Query planner:** conditions on the primary key (`id = 5`, `id > 100`, `id BETWEEN a AND b`) turn a full scan into a B+tree range seek.
-- **Shell:** boxed tables interactively, SQLite-compatible `a|b|c` output for scripts, and `.tables`, `.schema`, `.stats`, `.check`.
+- Storage is a single database file of 4 KB pages. Leaf pages use slots so rows can be different lengths.
+- Each table is a B+tree keyed by rowid. Leaves are linked to each other for range scans, and nodes split when they get full.
+- When ids are inserted in order, it uses a special split for appending, which made the file half the size. There is also a self-check command (`.check`) for the tree.
+- The buffer pool uses LRU eviction and pin counts, and `.stats` shows the cache hits and misses.
+- Transactions work with `BEGIN`, `COMMIT` and `ROLLBACK`, and single statements run in autocommit.
+- The write-ahead log uses frames with a CRC32 checksum. Recovery runs at startup and catches a half-written (torn) frame.
+- Each statement is atomic, because constraints are checked before anything is written.
+- SQL has `CREATE TABLE`, `DROP TABLE`, `INSERT` (many rows), `UPDATE` and `DELETE`, with `INTEGER` and `TEXT` columns, `INTEGER PRIMARY KEY` and `NOT NULL`.
+- `SELECT` supports `WHERE`, `GROUP BY`, `ORDER BY` with several keys, and `LIMIT`/`OFFSET`. It has `COUNT`, `SUM`, `MIN` and `MAX`, plus small functions like `LENGTH` and `UPPER`.
+- `NULL` follows SQL's three-valued logic, and `BETWEEN`, `IS NULL` and `||` work. `EXPLAIN` shows the plan.
+- A simple planner looks for conditions on the primary key (`id = 5`, `id > 100`, `id BETWEEN a AND b`) and seeks straight to that range in the B+tree instead of scanning the whole table.
+- The shell shows boxed tables when you use it by hand and SQLite-style `a|b|c` output for scripts. It has `.tables`, `.schema`, `.stats` and `.check`.
 
 ## Quick start
 
@@ -118,27 +110,27 @@ crash tests: all passed
  pager.c  buffer pool (LRU, pins) ─── COMMIT ──▶ WAL (fsync) ──▶ database file
 ```
 
-Details: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) · design decisions: [docs/DECISIONS.md](docs/DECISIONS.md) · performance: [docs/BENCHMARKS.md](docs/BENCHMARKS.md) · build log: [docs/DEV-LOG.md](docs/DEV-LOG.md)
+More detail is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), the design decisions are in [docs/DECISIONS.md](docs/DECISIONS.md), performance is in [docs/BENCHMARKS.md](docs/BENCHMARKS.md), and the build steps are in [docs/DEV-LOG.md](docs/DEV-LOG.md).
 
 ## Testing
 
-| Suite | What it proves |
+| Suite | What it checks |
 |---|---|
-| `tests/test_btree.c` | 60,000 random inserts and 30,000 deletes with a 16-page buffer pool (constant eviction). After each phase: every key found, cursor order correct, B+tree invariants hold, and the data survives close/reopen. Rollback restores the exact previous state. |
-| `tests/run_sql_tests.sh` | 12 SQL scripts (basics, NULL logic, ordering, aggregates, updates, transactions, constraints, 5,000-row workloads, Unicode) produce **identical output to SQLite** and the same number of errors. |
-| `tests/crash_test.sh` | Simulated power failures inside `COMMIT`. Mid-WAL, the transaction is gone; after the WAL fsync, it is recovered; with a torn final frame, it is ignored. The B+tree is intact in every case. |
-| `make asan` | All of the above under AddressSanitizer and UBSan. |
+| `tests/test_btree.c` | 60,000 random inserts and 30,000 deletes with only a 16-page buffer pool, so pages are evicted all the time. After each phase every key is found, the cursor order is right, the B+tree rules hold, and the data survives close and reopen. Rollback brings back the exact old state. |
+| `tests/run_sql_tests.sh` | 12 SQL scripts (basics, NULL logic, ordering, aggregates, updates, transactions, constraints, 5,000-row workloads, Unicode) give the same output as SQLite and the same number of errors. |
+| `tests/crash_test.sh` | Simulated power failures inside `COMMIT`. If it dies in the middle of the WAL the transaction is gone, after the WAL fsync it is recovered, and a torn last frame is ignored. The B+tree is fine in every case. |
+| `make asan` | All of the above again under AddressSanitizer and UBSan. |
 
 ## Known limitations
 
-- **Types:** only `INTEGER` and `TEXT` (no floating point, so no `AVG`), and only the `INTEGER PRIMARY KEY` index (no secondary indexes or joins).
-- **Single writer:** one process at a time, enforced with a file lock. There is no concurrent access.
-- **No space reuse:** deleted rows leave space inside pages that later inserts reuse, but underfull pages are not merged, and dropped tables' pages are zeroed rather than put on a free list.
-- **Transactions:** a transaction's dirty pages must fit in memory (no-steal); the buffer pool grows temporarily if needed.
+- Only `INTEGER` and `TEXT` types, so no floating point and no `AVG`. The only index is the `INTEGER PRIMARY KEY`, so there are no secondary indexes and no joins.
+- Only one process can use the file at a time. A file lock enforces that.
+- Space from deleted rows inside a page gets reused, but half-empty pages are not merged and pages of dropped tables are zeroed instead of going on a free list.
+- All pages changed by one transaction have to fit in memory (no-steal). The buffer pool grows for a while if it needs to.
 
 ## What I learned
 
-- **Why databases use B+trees.** High fan-out (340 children per node) makes 100,000 rows only 3 levels deep, and linked leaves make range scans sequential.
-- **Atomicity and durability come from ordering writes.** WAL first, fsync, then the database file. Crash tests at each point prove it.
-- **Split strategy matters.** A 50/50 split with sequential ids left every page half empty. Measuring file size found it, and an append-optimised split halved the file.
-- **Iterators keep memory flat.** Only `ORDER BY` and `GROUP BY` need to materialise rows.
+- I understand now why databases use B+trees. Each node has about 340 children, so 100,000 rows are only 3 levels deep, and linked leaves make range scans read pages in order.
+- Atomicity and durability come from the order of writes: first the WAL, then fsync, then the database file. I wrote crash tests at each point to prove it.
+- The split strategy matters a lot. A normal 50/50 split with ids in order left every page half empty. I found it by measuring the file size, and the append split made the file half the size.
+- I think the iterator model is a nice design, because memory stays flat. Only `ORDER BY` and `GROUP BY` need to hold rows in memory.
